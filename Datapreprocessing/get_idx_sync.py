@@ -9,6 +9,10 @@ config = toml.load(config_path)
 
 project_dir = Path(__file__).resolve().parent.parent
 project_name = config['project']['project_name']
+body_side = config['estimation']['other_parameters'].get('body_side', 'right').lower()
+if body_side not in ('left', 'right'):
+    raise ValueError("body_side must be 'left' or 'right' in config/config.toml")
+side_prefix = 'l' if body_side == 'left' else 'r'
 
 # 2. 解析路径
 imu_path_template = config['estimation']['file_paths']['imu_farm_fpath']
@@ -54,8 +58,10 @@ def on_click_img(event):
 if selected_indices['imu'] is not None:
     plt.figure(figsize=(12, 6))
     # 假设 CSV 中列名为 'rwrist u' 和 'rwrist v'，如果不同请调整
-    plt.plot(df_img['index'], df_img['rwrist u'], label='rwrist u', color='orange')
-    plt.plot(df_img['index'], df_img['rwrist v'], label='rwrist v', color='purple')
+    wrist_u = f'{side_prefix}wrist u'
+    wrist_v = f'{side_prefix}wrist v'
+    plt.plot(df_img['index'], df_img[wrist_u], label=wrist_u, color='orange')
+    plt.plot(df_img['index'], df_img[wrist_v], label=wrist_v, color='purple')
     plt.title("Image Keypoints (Click to select idx_sync_kpts)")
     plt.legend()
     plt.connect('button_press_event', on_click_img)

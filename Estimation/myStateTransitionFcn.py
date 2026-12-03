@@ -1,6 +1,6 @@
 import numpy as np
 
-def myStateTransitionFcn(x_prev, w, dt, n):
+def myStateTransitionFcn(x_prev, w, dt, n, process_noise_std=0.0035):
     """
     四元数状态转移函数 - 优化版本
     
@@ -14,7 +14,10 @@ def myStateTransitionFcn(x_prev, w, dt, n):
     - x_pred: 预测的四元数状态
     """
     # 生成带噪声的角速度
-    wn = w - 0.0035 * np.random.randn(n, 3)
+    if process_noise_std > 0.0:
+        wn = w - process_noise_std * np.random.randn(n, 3)
+    else:
+        wn = np.broadcast_to(np.asarray(w, dtype=float), (n, 3))
     
     # 向量化的quatexp计算
     half_wn_dt = 0.5 * wn * dt

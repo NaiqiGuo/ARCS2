@@ -58,6 +58,9 @@ __copyright__ = "Copyright 2021, Pose2Sim"
 __credits__ = ["David Pagnon"]
 __license__ = "BSD 3-Clause License"
 from importlib.metadata import version
+
+
+_latest_intrinsic_errors_px = {}
 __version__ = version('pose2sim')
 __maintainer__ = "David Pagnon"
 __email__ = "contact@david-pagnon.com"
@@ -554,6 +557,9 @@ def calibrate_intrinsics(calib_dir, intrinsics_config_dict):
     - K: intrinsic parameters: list of 3x3 arrays of floats
     '''
 
+    global _latest_intrinsic_errors_px
+    _latest_intrinsic_errors_px = {}
+
     try:
         intrinsics_cam_listdirs_names = sorted(next(os.walk(os.path.join(calib_dir, 'intrinsics')))[1])
     except StopIteration:
@@ -616,6 +622,7 @@ def calibrate_intrinsics(calib_dir, intrinsics_config_dict):
                                     None, None, flags=(cv2.CALIB_FIX_K3+cv2.CALIB_USE_LU))# + cv2.CALIB_FIX_PRINCIPAL_POINT))
         h, w = [np.float32(i) for i in img.shape[:-1]]
         ret.append(ret_cam)
+        _latest_intrinsic_errors_px[cam] = float(np.around(ret_cam, decimals=3))
         C.append(cam)
         S.append([w, h])
         D.append(dist[0])
@@ -1321,9 +1328,10 @@ def recap_calibrate(ret, calib_path, calib_full_type):
     
     calib = toml.load(calib_path)
     
-    ret_m, ret_px = [], []
+    ret_m, ret_px, camera_names = [], [], []
     for c, cam in enumerate(calib.keys()):
         if cam != 'metadata':
+            camera_names.append(cam)
             f_px = calib[cam]['matrix'][0][0]
             Dm = euclidean_distance(calib[cam]['translation'], [0,0,0])
             if calib_full_type in ['convert_qualisys', 'convert_vicon','convert_opencap', 'convert_biocv']:
@@ -1335,6 +1343,21 @@ def recap_calibrate(ret, calib_path, calib_full_type):
                 
     logging.info(f'\n--> Residual (RMS) calibration errors for each camera are respectively {ret_px} px, \nwhich corresponds to {ret_m} mm.\n')
     logging.info(f'Calibration file is stored at {calib_path}.')
+
+    error_report_path = os.path.join(os.path.dirname(calib_path), 'calibration_errors.txt')
+    with open(error_report_path, 'w', encoding='utf-8') as report:
+        report.write('Camera calibration residual RMS errors\n')
+        report.write(f'Calibration file: {calib_path}\n\n')
+        report.write(
+            'Camera\tIntrinsic error (px)\tExtrinsic error (px)\t'
+            'Extrinsic spatial error (mm)\n'
+        )
+        for camera_name, pixel_error, spatial_error in zip(camera_names, ret_px, ret_m):
+            intrinsic_error = _latest_intrinsic_errors_px.get(camera_name, 'not recalculated')
+            report.write(
+                f'{camera_name}\t{intrinsic_error}\t{pixel_error}\t{spatial_error}\n'
+            )
+    logging.info(f'Calibration error report is stored at {error_report_path}.')
 
 
 def calibrate_cams_all(config_dict, calib_dir=None):

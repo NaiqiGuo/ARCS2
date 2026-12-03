@@ -21,11 +21,15 @@ Dependencies:
 from __future__ import annotations
 
 import os
+import csv
 import sys
+import shutil
 import time
 import msvcrt  # Windows-only non-blocking keyboard input
 import threading
 import ctypes
+import tempfile
+from pathlib import Path
 from datetime import datetime
 from typing import Callable, Protocol, runtime_checkable, cast
 from collections.abc import Iterable
@@ -88,7 +92,7 @@ class ObsWsClient(Protocol):
 
 
 class ObsController:
-    def __init__(self, host: str = "localhost", port: int = 4455, password: str = "XmSt8BQ3Z0jSSP1Z") -> None:
+    def __init__(self, host: str = "localhost", port: int = 4455, password: str = "tIf8tfbRghuCmmi6") -> None:
         from typing import Any  # local import to avoid global Any when obsws not installed
         self._client: Any | None = None
         self._host: str = host
@@ -269,11 +273,13 @@ def _wait_until(target_monotonic: float) -> None:
 
 def coordinated_start(obs: ObsController, obs_ok: bool, devices: list[object], logger: SyncLogger | None = None) -> tuple[set[str], dict[str, int]]:
     """
-    在同一时刻（下一秒边界）并行启动：OBS 虚拟摄像头 + 所有 IMU 板载录制。
+    等待 5 秒后并行启动：OBS 虚拟摄像头 + 所有 IMU 板载录制。
     返回 (started_ids, index_by_id)。
     """
     go = threading.Event()
-    target = time.perf_counter() + 1.0  # 下一秒附近
+    target = time.perf_counter() + 5.0
+    start_targets = "IMU 录制和 OBS 虚拟摄像头" if obs_ok else "IMU 录制"
+    print(f"[SYNC] 等待 5 秒后触发{start_targets}，请做好准备。", flush=True)
     if logger:
         logger.log_target(phase="start", target_mono=target)
 
@@ -317,15 +323,9 @@ def coordinated_start(obs: ObsController, obs_ok: bool, devices: list[object], l
                             index_by_id[did] = d.recordingCount()
                         except Exception:
                             pass
-                        # 记录日志：对齐/实际及设备 startUTC（若可用）
-                        extra = ""
-                        try:
-                            ri = d.getRecordingTime()
-                            extra = f"startUTC={ri.startUTC()}"
-                        except Exception:
-                            pass
+                        # Host timestamps avoid querying the SDK during recording.
                         if logger:
-                            logger.log(phase="start", role="imu", device_id=did, target_mono=target, actual_mono=actual, extra=extra)
+                            logger.log(phase="start", role="imu", device_id=did, target_mono=target, actual_mono=actual)
             except Exception:
                 pass
 
@@ -336,15 +336,25 @@ def coordinated_start(obs: ObsController, obs_ok: bool, devices: list[object], l
     for t in threads:
         t.start()
 
+    # 用同一个目标时刻更新进度，避免刷新进度条累积延迟。
+    while True:
+        remaining = target - time.perf_counter()
+        if remaining <= 0.1:
+            break
+        filled = max(0, min(20, int((1.0 - remaining / 5.0) * 20)))
+        bar = "#" * filled + "-" * (20 - filled)
+        print(f"\r[SYNC] [{bar}] 剩余 {remaining:4.1f} 秒", end="", flush=True)
+        time.sleep(min(0.1, max(0.0, remaining - 0.1)))
+
     # 等到对齐时刻再广播开始
     _wait_until(target)
     now_mono = time.perf_counter()
+    go.set()
+    print("\r[SYNC] [####################] 剩余  0.0 秒", flush=True)
     delta_ms = (now_mono - target) * 1000.0
-    print(f"[SYNC] 已到达开始对齐时刻，正在同时触发 OBS 与 IMU (目标={target:.6f}, 实际={now_mono:.6f}, 偏差={delta_ms:.3f} ms)")
+    print(f"[SYNC] 已到达开始对齐时刻，正在同时触发{start_targets} (目标={target:.6f}, 实际={now_mono:.6f}, 偏差={delta_ms:.3f} ms)")
     if logger:
         logger.log(phase="start", role="host", device_id="host", target_mono=target, actual_mono=now_mono, extra="anchor")
-    go.set()
-
     # 等待线程结束（给一点时间即可）
     for t in threads:
         t.join(timeout=2.0)
@@ -441,15 +451,75 @@ def _reset_export_flags(xdpc_handler: xd.XdpcHandler) -> None:
         pass
 
 
+IMU_COLUMNS = (
+    "PacketCounter", "SampleTimeFine", "Quat_W", "Quat_X", "Quat_Y", "Quat_Z",
+    "dq_W", "dq_X", "dq_Y", "dq_Z", "dv[1]", "dv[2]", "dv[3]",
+    "Acc_X", "Acc_Y", "Acc_Z", "Gyr_X", "Gyr_Y", "Gyr_Z",
+)
+
+
+def normalize_imu_csv(path: str | Path) -> bool:
+    """Return whether a row-based PacketCounter was added; preserve metadata."""
+    path = Path(path)
+    temporary_path = None
+    try:
+        with path.open("r", encoding="utf-8-sig", errors="surrogateescape", newline="") as source:
+            preamble = []
+            for line in source:
+                header = next(csv.reader([line]))
+                if "SampleTimeFine" in header:
+                    break
+                preamble.append(line)
+            else:
+                raise ValueError(f"No IMU column header found in {path}")
+
+            if len(set(header)) != len(header):
+                raise ValueError(f"Duplicate columns in {path}")
+            missing = set(IMU_COLUMNS[1:]) - set(header)
+            if missing:
+                raise ValueError(f"Missing IMU columns in {path}: {sorted(missing)}")
+            generated_counter = "PacketCounter" not in header
+            columns = list(IMU_COLUMNS) + [name for name in header if name not in IMU_COLUMNS]
+
+            # Replace only after every row validates, leaving a failed export intact.
+            with tempfile.NamedTemporaryFile(
+                mode="w", dir=path.parent, prefix=path.name + ".", suffix=".tmp",
+                encoding="utf-8", errors="surrogateescape", newline="", delete=False,
+            ) as output:
+                temporary_path = Path(output.name)
+                output.writelines(preamble)
+                writer = csv.writer(output)
+                writer.writerow(columns)
+                counter = 0
+                for values in csv.reader(source):
+                    if not values:
+                        continue
+                    if len(values) != len(header):
+                        raise ValueError(f"Invalid IMU row {counter} in {path}")
+                    row = dict(zip(header, values))
+                    if generated_counter:
+                        row["PacketCounter"] = str(counter)
+                    writer.writerow([row[name] for name in columns])
+                    counter += 1
+                if counter == 0:
+                    raise ValueError(f"No IMU samples in {path}")
+        os.replace(temporary_path, path)
+        return generated_counter
+    finally:
+        if temporary_path is not None and temporary_path.exists():
+            temporary_path.unlink()
+
+
 def _select_standard_export_fields() -> object:
     exportData = movelladot_pc_sdk.XsIntArray()
     exportData.push_back(movelladot_pc_sdk.RecordingData_Timestamp)
     # exportData.push_back(movelladot_pc_sdk.RecordingData_Euler)
-    # exportData.push_back(movelladot_pc_sdk.RecordingData_Acceleration)
+    exportData.push_back(movelladot_pc_sdk.RecordingData_Acceleration)
     exportData.push_back(movelladot_pc_sdk.RecordingData_Quaternion)
+    exportData.push_back(movelladot_pc_sdk.RecordingData_dQ)
+    exportData.push_back(movelladot_pc_sdk.RecordingData_dV)
     exportData.push_back(movelladot_pc_sdk.RecordingData_AngularVelocity)
     # exportData.push_back(movelladot_pc_sdk.RecordingData_MagneticField)
-    exportData.push_back(movelladot_pc_sdk.RecordingData_Status)
     return exportData
 
 
@@ -458,16 +528,21 @@ def export_all_expected_over_usb(
     expected_ids: set[str],
     expected_index_hint: dict[str, int],
     timeout_s: int = 1800,
-) -> None:
+    output_dir: str | Path | None = None,
+) -> dict[str, str]:
     """Export recording for each expected device ID.
     - Keeps polling for USB devices until all are exported or timeout.
     - Exports to IMU_data/ device_<tag>_<index>.csv
     """
     if not expected_ids:
         print("[Export] 没有需要导出的设备。")
-        return
+        return {}
+
+    export_dir = Path(output_dir) if output_dir is not None else Path(_imu_data_dir())
+    export_dir.mkdir(parents=True, exist_ok=True)
 
     exported: set[str] = set()
+    exported_paths: dict[str, str] = {}
     t0 = time.time()
     hint_printed = False
 
@@ -517,7 +592,7 @@ def export_all_expected_over_usb(
                 continue
 
             csv_name = f"device_{device.deviceTagName()}_{recordingIndex}.csv"
-            csv_path = os.path.join(_imu_data_dir(), csv_name)
+            csv_path = str(export_dir / csv_name)
             print(f"[{dev_id}] 导出到 {csv_path}")
 
             if not device.enableLogging(csv_path):
@@ -534,9 +609,9 @@ def export_all_expected_over_usb(
             while not xdpc_handler.exportDone() and movelladot_pc_sdk.XsTimeStamp_nowMs() - start_ms <= 10 * 60 * 1000:
                 time.sleep(0.1)
 
-            if xdpc_handler.exportDone():
-                print(f"[{dev_id}] 导出完成。数据包: {xdpc_handler.packetsReceived()}")
-                exported.add(dev_id)
+            export_complete = xdpc_handler.exportDone()
+            if export_complete:
+                print(f"[{dev_id}] 设备数据传输完成。数据包: {xdpc_handler.packetsReceived()}")
             else:
                 print(f"[{dev_id}] 导出超时，尝试停止导出...")
                 if not device.stopExportRecording():
@@ -545,6 +620,17 @@ def export_all_expected_over_usb(
                     print(f"[{dev_id}] 已停止导出。")
 
             device.disableLogging()
+            if export_complete:
+                try:
+                    generated_counter = normalize_imu_csv(csv_path)
+                except (OSError, ValueError, csv.Error) as exc:
+                    print(f"[{dev_id}] CSV 列顺序整理失败，保留原始导出文件: {exc}")
+                    raise
+                if generated_counter:
+                    print(f"[{dev_id}] PacketCounter 已按行号从 0 生成（非设备原始包计数）。")
+                print(f"[{dev_id}] CSV 已按标准列顺序保存。")
+                exported.add(dev_id)
+                exported_paths[dev_id] = csv_path
 
         # brief pause before next scan
         time.sleep(1.0)
@@ -555,6 +641,7 @@ def export_all_expected_over_usb(
     else:
         missing = sorted(list(expected_ids - exported))
         print(f"[Export] 超时仍未导出的设备: {missing}")
+    return exported_paths
 
 
 # ---------- Main workflow ----------
@@ -609,34 +696,27 @@ def main() -> None:
 
     print("录制中... 按 's' 同时停止 IMU 与 OBS 虚拟摄像头。")
 
+    # Automatically stop after 100 seconds; pressing 's' still stops early.
+    record_duration_seconds = 100.0
+    recording_started_at = time.perf_counter()
+
     # Non-blocking wait for 's' while printing time info
-    start_utc_hint: int | None = None
     while True:
-        # print timed info for the first device
-        if devices:
-            try:
-                rec_info = devices[0].getRecordingTime()
-                ts = movelladot_pc_sdk.XsTimeStamp()
-                ts.setMsTime(rec_info.startUTC() * 1000)
-                now_utc = int(time.time())
-                dev_start_utc = rec_info.startUTC()
-                if dev_start_utc > 0:
-                    elapsed = max(0, now_utc - int(dev_start_utc))
-                else:
-                    if start_utc_hint is None:
-                        start_utc_hint = now_utc
-                        elapsed = 0
-                    else:
-                        elapsed = now_utc - start_utc_hint
-                total = rec_info.totalRecordingTime()
-                remaining = rec_info.remainingRecordingTime()
-                unknown_remaining = (total >= 65535) or (remaining >= 65535)
-                base = f"Recording start: {ts.utcToLocalTime().toXsString()} | elapsed: {elapsed} s"
-                if not unknown_remaining:
-                    base += f" | remaining: {remaining} s"
-                print(f"{base}\r", end="", flush=True)
-            except Exception:
-                pass
+        elapsed = min(time.perf_counter() - recording_started_at, record_duration_seconds)
+        remaining = max(0.0, record_duration_seconds - elapsed)
+        progress = elapsed / record_duration_seconds
+        # Stay below the terminal width so carriage-return updates never wrap.
+        line_width = max(1, shutil.get_terminal_size(fallback=(80, 24)).columns - 1)
+        suffix = f" {progress:3.0%} {elapsed:5.1f}/{record_duration_seconds:g}s"
+        bar_width = max(1, min(30, line_width - len(suffix) - 2))
+        filled = int(bar_width * progress)
+        bar = '#' * filled + '-' * (bar_width - filled)
+        line = f"[{bar}]{suffix}"[:line_width]
+        sys.stdout.write('\r' + line.ljust(line_width))
+        sys.stdout.flush()
+        if elapsed >= record_duration_seconds:
+            print(f"\nReached {record_duration_seconds:g} seconds. Stopping both...")
+            break
         if msvcrt.kbhit():
             ch = msvcrt.getch()
             try:
@@ -646,7 +726,7 @@ def main() -> None:
             if c == "s":
                 print("\n's' detected. Stopping both...")
                 break
-        time.sleep(1.0)
+        time.sleep(0.1)
 
     # 6) Stop IMU and OBS（并行对齐停止）
     coordinated_stop(obs, obs_ok, devices, logger=sync_logger)

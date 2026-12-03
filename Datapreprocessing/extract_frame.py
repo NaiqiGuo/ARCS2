@@ -34,9 +34,9 @@ if __name__ == "__main__":
     # --- 配置路径 ---
     # 请修改为你实际的视频路径
     # 例如: r"Data\20251028\videos\cam1.mp4"
-    video_file = r"D:\ARCS2\Project Code\Data\20251205\videos\extrinsic\cam3-2025-12-05 16-47-38.mp4"
+    video_file = r"C:\Users\peer_user\Videos\3.mp4"
     
     # 输出图片的文件名
-    output_image = r"D:\ARCS2\Project Code\Data\20251205170451\calibration\extrinsics\ext_cam03_img\cam03.png"
+    output_image = r"C:\Users\peer_user\Videos\3.png"
     
     extract_first_frame(video_file, output_image)

@@ -56,65 +56,63 @@ def estimatePose(q0,
 				 stateTransitionFcn,
 				 measurementLikelihoodFcn,
 				 noFilter=False):
-	particles = np.tile(q0.reshape(4,1), (1,N)) + 0.1*np.random.randn(4,N)
+	# All particles represent the known initial orientation at the first IMU sample.
+	# Process noise in the transition function creates particle diversity afterwards.
+	particles = np.tile(q0.reshape(4,1), (1,N))
 	_normalize_quaternions(particles)
 
 	weights = np.ones(N)/N
 
 	sz_w = w_sw.shape[0]
+	if sz_w < 2:
+		raise ValueError("At least two IMU samples are required for integration.")
+	if np.any(np.diff(w_sw[:,0]) <= 0):
+		raise ValueError("IMU timestamps must be strictly increasing.")
 	qEst = np.empty((4, sz_w), dtype=np.float64)
 	qEst[:,0] = q0
 
 	if noFilter:
-		dt_w = w_sw[1,0] - w_sw[0,0]
 		for k in range(1, sz_w):
-			qEst[:,k] = stateTransitionFcn(qEst[:,k-1], w_sw[k,1:], dt_w, 1)
+			dt_w = w_sw[k,0] - w_sw[k-1,0]
+			qEst[:,k] = stateTransitionFcn(
+				qEst[:,k-1], w_sw[k,1:], dt_w, 1, process_noise_std=0.0
+			)
 		return qEst
 
-	dt_w = w_sw[1,0] - w_sw[0,0]
 	idx_kpts = 0
 
 	for idx_w in tqdm(range(sz_w), desc="Estimating", leave=True):
 		t = w_sw[idx_w,0]
-		has_meas = (idx_kpts < keypoints.shape[0]) and ((t - keypoints[idx_kpts,0]) > 0.0)
 
-		if has_meas:
-			krow = keypoints[idx_kpts,1:]
-			valid = np.all(krow != 0.0)
-
-			if valid:
-				# correct then predict
-				L = measurementLikelihoodFcn(particles, krow, fx, fy, T_cw)
-				weights *= L
-				s = np.sum(weights)
-				if s > 0.0:
-					weights /= s
-				else:
-					weights[:] = 1.0 / N
-				denom = np.sum(weights*weights) + 1e-12
-				Neff = 1.0 / denom
-				if Neff < 0.5 * N:
-					idx = multinomial_resample(weights)
-					particles = particles[:, idx]
-					weights[:] = 1.0 / N
-				qEst[:,idx_w] = _quat_mean(weights, particles)
-				w_vec = w_sw[idx_w,1:]
-				particles = stateTransitionFcn(particles, w_vec, dt_w, N)
-				_normalize_quaternions(particles)
-				idx_kpts += 1
-			else:
-				# invalid measurement: predict and consume this measurement
-				w_vec = w_sw[idx_w,1:]
-				particles = stateTransitionFcn(particles, w_vec, dt_w, N)
-				_normalize_quaternions(particles)
-				qEst[:,idx_w] = _quat_mean(weights, particles)
-				idx_kpts += 1
-		else:
-			# no measurement: predict only
-			w_vec = w_sw[idx_w,1:]
-			particles = stateTransitionFcn(particles, w_vec, dt_w, N)
+		# Predict from the previous IMU timestamp to the current timestamp.
+		if idx_w > 0:
+			dt_w = t - w_sw[idx_w-1,0]
+			particles = stateTransitionFcn(particles, w_sw[idx_w,1:], dt_w, N)
 			_normalize_quaternions(particles)
-			qEst[:,idx_w] = _quat_mean(weights, particles)
+
+		# Apply every video observation that has arrived by this IMU timestamp.
+		while idx_kpts < keypoints.shape[0] and keypoints[idx_kpts,0] <= t:
+			krow = keypoints[idx_kpts,1:]
+			idx_kpts += 1
+			if not np.all(krow != 0.0):
+				continue
+
+			L = measurementLikelihoodFcn(particles, krow, fx, fy, T_cw)
+			weights *= L
+			s = np.sum(weights)
+			if np.isfinite(s) and s > 0.0:
+				weights /= s
+			else:
+				weights[:] = 1.0 / N
+
+			Neff = 1.0 / (np.sum(weights*weights) + 1e-12)
+			if Neff < 0.5 * N:
+				indices = multinomial_resample(weights)
+				particles = particles[:, indices]
+				weights[:] = 1.0 / N
+
+		# qEst[:, idx_w] now always represents exactly w_sw[idx_w, 0].
+		qEst[:,idx_w] = _quat_mean(weights, particles)
 
 	return qEst
 

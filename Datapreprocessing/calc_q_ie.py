@@ -14,7 +14,21 @@ imu_board_path = Path(path_template.format(project_dir=project_dir, project_name
 
 print(f"Reading IMU data from: {imu_board_path}")
 
-df = pd.read_csv(imu_board_path)
+# Movella App exports can include metadata lines before the CSV header, while
+# SDK exports usually start directly with the header. Locate the quaternion
+# header automatically so both formats are accepted.
+header_row = None
+with open(imu_board_path, 'r', encoding='utf-8-sig', errors='replace') as f:
+    for line_number, line in enumerate(f):
+        columns = [column.strip() for column in line.strip().split(',')]
+        if {'Quat_W', 'Quat_X', 'Quat_Y', 'Quat_Z'}.issubset(columns):
+            header_row = line_number
+            break
+
+if header_row is None:
+    raise ValueError(f"Quaternion columns were not found in: {imu_board_path}")
+
+df = pd.read_csv(imu_board_path, skiprows=header_row)
 
 q_w = df['Quat_W'].mean()
 q_x = df['Quat_X'].mean()

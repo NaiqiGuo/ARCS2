@@ -58,7 +58,7 @@ class XdpcHandler(movelladot_pc_sdk.XsDotCallback):
         self.__progressTotal = 0
         self.__packetsReceived = 0
 
-        self.__detectedDots = list()
+        self.__detectedDots = movelladot_pc_sdk.XsPortInfoArray()
         self.__connectedDots = list()
         self.__connectedUsbDots = list()
         self.__maxNumberOfPacketsInBuffer = max_buffer_size
@@ -111,6 +111,10 @@ class XdpcHandler(movelladot_pc_sdk.XsDotCallback):
         Disables device detection when done
 
         """
+        global waitForConnections
+        waitForConnections = True
+        self.__detectedDots = movelladot_pc_sdk.XsPortInfoArray()
+
         # Start a scan and wait until we have found one or more DOT Devices
         print("Scanning for devices...")
         self.__manager.enableDeviceDetection()
@@ -122,15 +126,18 @@ class XdpcHandler(movelladot_pc_sdk.XsDotCallback):
         print("Press any key or wait 1 min to stop scanning...")
         connectedDOTCount = 0
         startTime = movelladot_pc_sdk.XsTimeStamp_nowMs()
-        while waitForConnections and not self.errorReceived() and movelladot_pc_sdk.XsTimeStamp_nowMs() - startTime <= 60000:
-            time.sleep(0.1)
+        try:
+            while waitForConnections and not self.errorReceived() and movelladot_pc_sdk.XsTimeStamp_nowMs() - startTime <= 60000:
+                time.sleep(0.1)
 
-            nextCount = len(self.detectedDots())
-            if nextCount != connectedDOTCount:
-                print(f"Number of connected DOTs: {nextCount}. Press any key to start.")
-                connectedDOTCount = nextCount
-
-        self.__manager.disableDeviceDetection()
+                nextCount = len(self.detectedDots())
+                if nextCount != connectedDOTCount:
+                    print(f"Number of connected DOTs: {nextCount}. Press any key to start.")
+                    connectedDOTCount = nextCount
+        finally:
+            listener.stop()
+            listener.join()
+            self.__manager.disableDeviceDetection()
         print("Stopped scanning for devices.")
 
     def connectDots(self):
@@ -331,7 +338,8 @@ class XdpcHandler(movelladot_pc_sdk.XsDotCallback):
             port_info: The XsPortInfo of the discovered information
         """
         if not whitelist or port_info.bluetoothAddress() in whitelist:
-            self.__detectedDots.append(port_info)
+            # Copy into SDK-owned storage; callback arguments may be borrowed.
+            self.__detectedDots.push_back(port_info)
         else:
             print(f"Ignoring {port_info.bluetoothAddress()}")
 

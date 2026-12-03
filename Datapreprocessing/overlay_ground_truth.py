@@ -5,15 +5,26 @@ import toml
 from pathlib import Path
 
 # 1. 配置路径
-project_dir = Path(r"D:\ARCS2\Project Code\Data\20251230202711")
-video_path = project_dir / "videos" / "cam01.mp4"
+repo_dir = Path(__file__).resolve().parent.parent
+config = toml.load(repo_dir / "config" / "config.toml")
+project_name = config["project"]["project_name"]
+body_side = config["estimation"]["other_parameters"].get("body_side", "right").lower()
+if body_side not in ("left", "right"):
+    raise ValueError("body_side must be 'left' or 'right' in config/config.toml")
+camera_index = int(config["estimation"].get("camera_selection", {}).get("camera_index", 1))
+camera_name = f"cam{camera_index:02d}"
+
+project_dir = repo_dir / "Data" / project_name
+video_path = project_dir / "videos" / f"{camera_name}.mp4"
 ground_csv_path = project_dir / "ground_data" / "ground.csv"
 calib_path = project_dir / "calibration" / "Calib_scene.toml"
-output_video_path = project_dir / "cam01_overlay.mp4"
+visualization_dir = project_dir / "visualization"
+visualization_dir.mkdir(parents=True, exist_ok=True)
+output_video_path = visualization_dir / f"{camera_name}_{body_side}_overlay.mp4"
 
 # 手动对齐参数 (正值表示 Ground Truth 滞后，需要向左移；负值表示 Ground Truth 超前，需要向右移)
 # 这里的 offset 是帧数
-GROUND_OFFSET = 10#-40
+GROUND_OFFSET = 0#-40 10
 
 # 2. 读取标定参数
 calib_data = toml.load(calib_path)
@@ -21,7 +32,7 @@ calib_data = toml.load(calib_path)
 # 注意：toml 结构可能不同，这里假设直接在根下或者在 'cameras' 下
 # 根据提供的结构，通常是 calib_data['int_cam01_img'] 等
 
-cam_key_int = 'int_cam01_img'
+cam_key_int = f'int_{camera_name}_img'
 
 # 内参
 K = np.array(calib_data[cam_key_int]['matrix'])
@@ -63,6 +74,11 @@ total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 print(f"Processing video: {video_path}")
 print(f"Total frames: {total_frames}")
 
+projected_frames = 0
+projected_points = 0
+sample_image_path = visualization_dir / f"{camera_name}_{body_side}_overlay_sample.png"
+sample_saved = False
+
 # --- 数据预处理 ---
 # 读取 CSV，跳过前 3 行 (header 2 lines + 1 empty line)
 # 实际上 pandas read_csv header=1 会把第二行当做列名，第一行被忽略。
@@ -79,7 +95,11 @@ with open(ground_csv_path, 'r') as f:
     header_line = f.readline().strip().split(',')
 
 # 用户需要的部位
-target_parts = ['RShoulder', 'RElbow', 'RWrist', 'Neck', 'Hip', 'RAnkle', 'RHip', 'RKnee']
+side_marker = 'L' if body_side == 'left' else 'R'
+target_parts = [
+    f'{side_marker}Shoulder', f'{side_marker}Elbow', f'{side_marker}Wrist',
+    'Neck', 'Hip', f'{side_marker}Ankle', f'{side_marker}Hip', f'{side_marker}Knee'
+]
 target_indices = []
 
 print("Selected parts indices:")
@@ -99,6 +119,7 @@ while True:
     ret, frame = cap.read()
     if not ret:
         break
+    points_this_frame = 0
     
     current_frame_num = frame_idx # 假设视频从 0 开始，或者根据实际情况调整
     # ground.csv 的 Frame# 通常是从 0 或 1 开始的，且可能不是连续的或者有偏移
@@ -164,6 +185,14 @@ while True:
             x, y = int(p[0]), int(p[1])
             if 0 <= x < width and 0 <= y < height:
                 cv2.circle(frame, (x, y), 4, (0, 0, 255), -1) # 红色点
+                points_this_frame += 1
+
+    if points_this_frame > 0:
+        projected_frames += 1
+        projected_points += points_this_frame
+        if not sample_saved:
+            cv2.imwrite(str(sample_image_path), frame)
+            sample_saved = True
                 
     out.write(frame)
     frame_idx += 1
@@ -172,4 +201,26 @@ while True:
 
 cap.release()
 out.release()
+
+summary_path = visualization_dir / f"{camera_name}_{body_side}_overlay_summary.txt"
+with summary_path.open('w', encoding='utf-8') as summary:
+    summary.write('Ground Truth video overlay summary\n')
+    summary.write(f'Project: {project_name}\n')
+    summary.write(f'Body side: {body_side}\n')
+    summary.write(f'Camera: {camera_name}\n')
+    summary.write(f'Calibration key: {cam_key_int}\n')
+    summary.write(f'Ground offset (frames): {GROUND_OFFSET}\n')
+    summary.write(f'Video FPS: {fps}\n')
+    summary.write(f'Input video frames: {total_frames}\n')
+    summary.write(f'Processed frames: {frame_idx}\n')
+    summary.write(f'Frames with projected points: {projected_frames}\n')
+    summary.write(f'Total visible projected points: {projected_points}\n')
+    summary.write(f'Target parts: {target_parts}\n')
+    summary.write(f'Input video: {video_path}\n')
+    summary.write(f'Ground CSV: {ground_csv_path}\n')
+    summary.write(f'Calibration: {calib_path}\n')
+    summary.write(f'Output video: {output_video_path}\n')
+    summary.write(f'Sample image: {sample_image_path if sample_saved else "not created"}\n')
+
 print("\nDone.")
+print(f"Overlay outputs saved to: {visualization_dir}")

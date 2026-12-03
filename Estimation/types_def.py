@@ -32,6 +32,7 @@ class FilePaths:
     imu_uarm_fpath: str
     image_fpath: str
     ground_fpath: str
+    imu_board_fpath: Optional[str] = None
 
 @dataclass
 class CameraParameters:
@@ -50,6 +51,7 @@ class InitialQuaternion:
 
 @dataclass
 class OtherParameters:
+    body_side: str
     num_particles: int
     hz_imu: float
     hz_image: float
@@ -85,6 +87,9 @@ class Config:
             raise ValueError("idx_sync_w / idx_sync_kpts 必须为 1-based 且 >= 1")
 
         # T_cw 是矩阵嵌套列表的最基本检查
+        if self.other_parameters.body_side.lower() not in ('left', 'right'):
+            raise ValueError("body_side must be 'left' or 'right'")
+
         if not isinstance(self.transformation_matrix.T_cw, list) or not self.transformation_matrix.T_cw:
             raise ValueError("transformation_matrix.T_cw 必须为嵌套列表")
 

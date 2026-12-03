@@ -1,34 +1,31 @@
 [project]
-project_name = "20251204173454"
+project_name = "2026091202"
 
 [estimation.file_paths]
 imu_farm_fpath = "{project_dir}/Data/{project_name}/imu_data/farm.csv"
 imu_uarm_fpath = "{project_dir}/Data/{project_name}/imu_data/uarm.csv"
-#imu_back_fpath = "{project_dir}/Data/{project_name}/imu_data/back.csv"
-#imu_lleg_fpath = "{project_dir}/Data/{project_name}/imu_data/lowerleg.csv"
-#imu_thigh_fpath = "{project_dir}/Data/{project_name}/imu_data/thigh.csv"
-#imu_board_fpath = "{project_dir}/Data/{project_name}/imu_data/checkboard.csv"
-
+imu_board_fpath = "{project_dir}/Data/{project_name}/imu_data/checkboard.csv"
 image_fpath = "{project_dir}/Data/{project_name}/measurement_data/measurement.csv"
 ground_fpath = "{project_dir}/Data/{project_name}/ground_data/ground.csv"
 
 [estimation.camera_parameters]
-fx = 1417.9836376637215
-fy = 1419.173225124115
+fx = 1140.7218220894902
+fy = 1143.2792185865846
 
 [estimation.camera_selection]
-camera_key = "int_cam03_img"
-camera_index = 3
+camera_key = "int_cam01_img"
+camera_index = 1
 
 [estimation.transformation_matrix]
-T_cw = [ [ 0.05350239114108202, 0.9976094318927611, -0.04373688993045727,], [ 0.026108228545747014, -0.045182163779178997, -0.9986375380879862,], [ -0.9982263543627714, 0.05228760345276612, -0.028463168846363074,],]
+T_cw = [ [ 0.5218589723544027, -0.8527904770094907, -0.02028830439273782,], [ -0.19495154218349792, -0.0960773891706368, -0.976095810610019,], [ 0.8304559646203302, 0.5133395928740343, -0.21639166623148348,],]
 
 [estimation.transform_quaternion]
-q_ie = [ 0.9928862293521181, -0.006074764899654523, 0.00197783310672526, 0.11889542030940028,]
+q_ie = [ 0.7006341102319982, 0.00010845953411463136, -0.0039964435094845254, -0.7135095376063456,]
 
 [estimation.other_parameters]
+body_side = "right"
 num_particles = 3000
 hz_imu = 60
 hz_image = 30.0
-idx_sync_w = 67
-idx_sync_kpts = 17
+idx_sync_w = 7149
+idx_sync_kpts = 1833

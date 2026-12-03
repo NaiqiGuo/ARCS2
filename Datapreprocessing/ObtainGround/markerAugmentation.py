@@ -307,7 +307,11 @@ def augment_markers_all(config_dict):
         # %% Extract minimum y-position across response markers. This is used
         # to align feet and floor when visualizing.
         response_markers_conc = [m for resp in response_markers_all for m in resp]
-        min_y_pos = trc_data[response_markers_conc].iloc[:,1::3].min().min()
+        response_y = trc_data[response_markers_conc].iloc[:, 1::3].to_numpy(
+            dtype=np.float64,
+            copy=False,
+        )
+        min_y_pos = float(np.nanmin(response_y))
             
         # %% If offset
         if feet_on_floor:

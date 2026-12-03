@@ -1,11 +1,29 @@
 from ultralytics import YOLO
 import cv2 as cv
+import torch
 import time
 import csv
 import os
 from pathlib import Path
 import toml
 from tqdm import tqdm
+
+# PyTorch 2.13 can reject NumPy 1.x arrays with the misleading error
+# "expected np.ndarray (got numpy.ndarray)". Ultralytics uses
+# torch.from_numpy() internally, so fall back to the compatible DLPack bridge.
+_torch_from_numpy = torch.from_numpy
+
+
+def _from_numpy_compatible(array):
+    try:
+        return _torch_from_numpy(array)
+    except TypeError as exc:
+        if "expected np.ndarray" not in str(exc):
+            raise
+        return torch.from_dlpack(array)
+
+
+torch.from_numpy = _from_numpy_compatible
 
 # hard-coded joint pair
 KEYPOINT_DICT={
@@ -50,6 +68,11 @@ project_root = Path(__file__).resolve().parent.parent  # .../Project Code
 cfg_path = project_root / 'config' / 'config.toml'
 cfg_data = toml.load(str(cfg_path))
 project_name = cfg_data['project']['project_name']
+body_side = cfg_data['estimation']['other_parameters'].get('body_side', 'right').lower()
+if body_side not in ('left', 'right'):
+    raise ValueError("body_side must be 'left' or 'right' in config/config.toml")
+side_prefix = 'l' if body_side == 'left' else 'r'
+print(f"Body side: {body_side}")
 
 # used for recording
 fcount = 0
@@ -88,9 +111,12 @@ while True:
 
     results = model(frame, show=False, verbose=False)
     
-    # Save detected frame
-    annotated_frame = results[0].plot()
-    out_video.write(annotated_frame)
+    # Saving an annotated frame via results[0].plot() calls Tensor.numpy(),
+    # which is incompatible with this environment's PyTorch/NumPy combination.
+    # The measurement CSV only needs the keypoints, so keep video output optional
+    # and write the original frame when the video writer is available.
+    if out_video.isOpened():
+        out_video.write(frame)
 
     keypoints= results[0].keypoints.xy      # all keypoints in original pixel coordinate for each detected person
     score = results[0].keypoints.conf
@@ -124,20 +150,19 @@ while True:
         #     except:
         #         continue
 
-        #only output right_elbow-right_wrist
-        right_shoulder = list(int(i) for i in kps[KEYPOINT_DICT["right_shoulder"]])
-        right_elbow = list(int(i) for i in kps[KEYPOINT_DICT["right_elbow"]])
-        right_wrist = list(int(i) for i in kps[KEYPOINT_DICT["right_wrist"]])
-        right_shoulder_conf = val[KEYPOINT_DICT["right_shoulder"]]
-        right_elbow_conf = val[KEYPOINT_DICT["right_elbow"]]
-        right_wrist_conf = val[KEYPOINT_DICT["right_wrist"]]
+        shoulder = list(int(i) for i in kps[KEYPOINT_DICT[f"{body_side}_shoulder"]])
+        elbow = list(int(i) for i in kps[KEYPOINT_DICT[f"{body_side}_elbow"]])
+        wrist = list(int(i) for i in kps[KEYPOINT_DICT[f"{body_side}_wrist"]])
+        shoulder_conf = val[KEYPOINT_DICT[f"{body_side}_shoulder"]]
+        elbow_conf = val[KEYPOINT_DICT[f"{body_side}_elbow"]]
+        wrist_conf = val[KEYPOINT_DICT[f"{body_side}_wrist"]]
 
-        right_hip = list(int(i) for i in kps[KEYPOINT_DICT["right_hip"]])
-        right_knee = list(int(i) for i in kps[KEYPOINT_DICT["right_knee"]])
-        right_ankle = list(int(i) for i in kps[KEYPOINT_DICT["right_ankle"]])
-        right_hip_conf = val[KEYPOINT_DICT["right_hip"]]
-        right_knee_conf = val[KEYPOINT_DICT["right_knee"]]
-        right_ankle_conf = val[KEYPOINT_DICT["right_ankle"]]
+        hip = list(int(i) for i in kps[KEYPOINT_DICT[f"{body_side}_hip"]])
+        knee = list(int(i) for i in kps[KEYPOINT_DICT[f"{body_side}_knee"]])
+        ankle = list(int(i) for i in kps[KEYPOINT_DICT[f"{body_side}_ankle"]])
+        hip_conf = val[KEYPOINT_DICT[f"{body_side}_hip"]]
+        knee_conf = val[KEYPOINT_DICT[f"{body_side}_knee"]]
+        ankle_conf = val[KEYPOINT_DICT[f"{body_side}_ankle"]]
         
         # add to original frame for visualization
         #frame = cv.circle(frame, right_elbow, 6, (255,255,255) , -1) #(BGR)
@@ -145,12 +170,12 @@ while True:
         #frame = cv.line(frame, right_elbow, right_wrist, (0,255,0), 3)
         
         out.append([fcount] + 
-                   right_shoulder + [right_shoulder_conf] + 
-                   right_elbow + [right_elbow_conf] + 
-                   right_wrist + [right_wrist_conf] +
-                   right_hip + [right_hip_conf] +
-                   right_knee + [right_knee_conf] +
-                   right_ankle + [right_ankle_conf])
+                   shoulder + [shoulder_conf] +
+                   elbow + [elbow_conf] +
+                   wrist + [wrist_conf] +
+                   hip + [hip_conf] +
+                   knee + [knee_conf] +
+                   ankle + [ankle_conf])
 
     #cv.imwrite(f"./{fcount}.jpg",frame)
     fcount+=1
@@ -167,12 +192,12 @@ measurement_dir = project_root / 'Data' / project_name / 'measurement_data'
 os.makedirs(measurement_dir, exist_ok=True)
 with open(str(measurement_dir / 'measurement.csv'), "w", newline="") as f:
     header = ['index', 
-              'rshoulder u','rshoulder v', 'rshoulder conf',
-              'relbow u', 'relbow v', 'relbow conf',
-              'rwrist u','rwrist v','rwrist conf',
-              'rhip u', 'rhip v', 'rhip conf',
-              'rknee u', 'rknee v', 'rknee conf',
-              'rankle u', 'rankle v', 'rankle conf']
+              f'{side_prefix}shoulder u',f'{side_prefix}shoulder v', f'{side_prefix}shoulder conf',
+              f'{side_prefix}elbow u', f'{side_prefix}elbow v', f'{side_prefix}elbow conf',
+              f'{side_prefix}wrist u',f'{side_prefix}wrist v',f'{side_prefix}wrist conf',
+              f'{side_prefix}hip u', f'{side_prefix}hip v', f'{side_prefix}hip conf',
+              f'{side_prefix}knee u', f'{side_prefix}knee v', f'{side_prefix}knee conf',
+              f'{side_prefix}ankle u', f'{side_prefix}ankle v', f'{side_prefix}ankle conf']
     writer = csv.writer(f)
     writer.writerow(header)
     writer.writerows(out)

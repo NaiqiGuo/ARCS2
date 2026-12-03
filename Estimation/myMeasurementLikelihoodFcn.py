@@ -3,9 +3,6 @@ from __future__ import annotations
 from typing import Union
 from utilspy.transFromQuat import transFromQuat
 import numpy as np
-from scipy.interpolate import CubicSpline
-import matplotlib.pyplot as plt
-import os
 
 
 def _rotate_vector_batch(qs, v=np.array([1.0, 0.0, 0.0])):
@@ -58,25 +55,26 @@ def myMeasurementLikelihoodFcn(
 	sigma=15.0,
 	bin_width=0.05,
 )-> Union[np.ndarray, float]:
+	"""Compare observed and predicted signed 2D segment directions.
+
+	``sigma`` is the expected keypoint noise in pixels. It is converted to an
+	angular uncertainty using the observed segment length.
+	"""
 
 	y = np.asarray(y, dtype=float).reshape(-1)
 
 	pt0 = y[0:2]
 	pt1 = y[3:5]
 	d = pt1 - pt0
-	du, dv = d[0], d[1]
-
-	rng = np.random.default_rng(8)
-	Gx = sigma * rng.standard_normal(n_samples)
-	Gy = sigma * rng.standard_normal(n_samples)
-	denom = dv + Gy
-
-	eps = 1e-12
-	denom = np.where(np.abs(denom) < eps, np.sign(denom) * eps, denom)
-	samples: np.ndarray = (du + Gx) / denom
+	segment_length = np.linalg.norm(d)
+	if not np.isfinite(segment_length) or segment_length < 1e-12:
+		q = np.asarray(x_pred)
+		return 0.0 if q.ndim == 1 else np.zeros(q.shape[1], dtype=float)
+	observed_dir = d / segment_length
 
 	q = np.asarray(x_pred, dtype=float)
 
+	# Match the negative-X sensor-to-segment convention used in main1.py.
 	l_w = _rotate_vector_batch(q, np.array([-1.0, 0.0, 0.0]))
 
 	# camera frame
@@ -85,98 +83,24 @@ def myMeasurementLikelihoodFcn(
 		raise ValueError("T_ce must be a 3x3 matrix.")
 	l_c = T_ce @ l_w  # (3,) or (3,N)
 
-	# project onto pixel frame and compute predicted slope
-	du_pred = fx * l_c[0]
-	dv_pred = fy * l_c[1]
-	if isinstance(dv_pred, np.ndarray):
-		dv_pred = np.where(np.abs(dv_pred) < eps, np.sign(dv_pred) * eps + (dv_pred == 0)*eps, dv_pred)
-	else:
-		if abs(dv_pred) < eps:
-			dv_pred = eps if dv_pred == 0 else np.sign(dv_pred) * eps
-	x_predicted: Union[np.ndarray, float] = du_pred / dv_pred
+	# Project the 3D segment direction onto the image plane. Keeping both
+	# components preserves the sign, unlike the old du/dv slope comparison.
+	predicted_2d = np.vstack((fx * l_c[0], fy * l_c[1]))
+	if predicted_2d.ndim == 1:
+		predicted_2d = predicted_2d.reshape(2, 1)
+	predicted_norm = np.linalg.norm(predicted_2d, axis=0)
+	valid = predicted_norm > 1e-12
+	predicted_dir = np.zeros_like(predicted_2d)
+	predicted_dir[:, valid] = predicted_2d[:, valid] / predicted_norm[valid]
 
-	# Histogram-based likelihood P(samples at x_predicted)
-	bw = float(bin_width)
-	s_min, s_max = float(samples.min()), float(samples.max())
-	if not np.isfinite(s_min) or not np.isfinite(s_max) or s_min == s_max:
-		return 0.0
+	cos_angle = np.clip(observed_dir @ predicted_dir, -1.0, 1.0)
+	angle_error = np.arccos(cos_angle)
+	angular_sigma = max(np.arctan2(float(sigma), segment_length), np.deg2rad(1.0))
+	likelihood = np.exp(-0.5 * (angle_error / angular_sigma) ** 2)
+	likelihood[~valid] = 0.0
+	likelihood = np.maximum(likelihood, 1e-300)
 
-	max_bins = 65536
-	span = float(s_max - s_min)
-	bw_eff: float = float(bw)
-	if span / bw_eff > max_bins:
-		bw_eff = float(span / max_bins)
-	
-	bw_half = bw_eff / 2.0
-
-	edges = np.arange(s_min, s_max + bw_eff, bw_eff, dtype=float)
-	if edges.size < 2:
-		edges = np.array([s_min - bw_eff, s_min + bw_eff])
-
-	counts: np.ndarray
-	edges: np.ndarray
-	counts, edges = np.histogram(samples, bins=edges)
-	bin_centers: np.ndarray = edges[:-1] + bw_half
-	density: np.ndarray = counts.astype(float) / float(n_samples)
-
-	# # Cubic spline (MATLAB 'spline' equivalent); allow extrapolation then clamp to >=0
-	likelihood = CubicSpline(bin_centers, density, extrapolate=True)(x_predicted)
-
-	
-	# Linear interpolation over histogram bin centers; extrapolate with edge densities
-	# if np.isscalar(x_predicted):
-	# 	likelihood = np.interp(x_predicted, bin_centers, density, left=density[0], right=density[-1])
-	# else:
-	# 	likelihood = np.interp(x_predicted, bin_centers, density, left=density[0], right=density[-1])
-	
-	# # Visualization: Save comparison of samples and x_predicted distributions
-	# # Use a function attribute to count calls
-	# if not hasattr(myMeasurementLikelihoodFcn, "call_count"):
-	# 	myMeasurementLikelihoodFcn.call_count = 0
-	
-	# # Save plot for the first few calls
-	# if myMeasurementLikelihoodFcn.call_count < 2: 
-	# 	try:
-	# 		plt.figure(figsize=(10, 6))
-			
-	# 		# Plot samples (Measurement distribution)
-	# 		plt.hist(samples, bins=edges, density=True, alpha=0.5, color='green', label='observations (samples)')
-			
-	# 		# Plot x_predicted (Particle predictions)
-	# 		if np.isscalar(x_predicted):
-	# 			plt.axvline(x=x_predicted, color='blue', linestyle='--', linewidth=2, label='Predicted (Scalar)')
-	# 		else:
-	# 			# Filter out extreme values for plotting if necessary
-	# 			x_pred_valid = x_predicted[np.isfinite(x_predicted)]
-	# 			# Clip to reasonable range for visualization if needed, or just plot
-	# 			# To avoid outliers compressing the view, we can limit to samples range +/- margin
-	# 			s_range = s_max - s_min
-	# 			view_min = s_min - 0.5 * s_range
-	# 			view_max = s_max + 0.5 * s_range
-				
-	# 			# Plot histogram of predictions
-	# 			plt.hist(x_pred_valid, bins=50, density=True, alpha=0.5, color='blue', label='Predicted (Particles)')
-	# 			plt.xlim(view_min, view_max)
-			
-	# 		plt.title(f'Likelihood vs Prediction (Call {myMeasurementLikelihoodFcn.call_count})')
-	# 		plt.xlabel('Slope value')
-	# 		plt.ylabel('Density')
-	# 		plt.legend()
-	# 		plt.grid(True, alpha=0.3)
-			
-	# 		# Save to 'debug_plots' directory
-	# 		save_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'debug_plots')
-	# 		os.makedirs(save_dir, exist_ok=True)
-	# 		save_path = os.path.join(save_dir, f'likelihood_dist_{myMeasurementLikelihoodFcn.call_count}.png')
-	# 		plt.savefig(save_path)
-	# 		plt.close()
-	# 		print(f"Saved debug plot to {save_path}")
-	# 	except Exception as e:
-	# 		print(f"Error plotting likelihood: {e}")
-
-	# myMeasurementLikelihoodFcn.call_count += 1
-
-	return np.maximum(0.0, likelihood)
+	return float(likelihood[0]) if q.ndim == 1 else likelihood
 
 
 if __name__ == "__main__":
