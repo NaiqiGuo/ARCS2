@@ -292,12 +292,14 @@ class XdpcHandler(movelladot_pc_sdk.XsDotCallback):
         Returns:
              The next available data packet for the Movella DOT with the provided bluetoothAddress
         """
-        if len(self.__packetBuffer[bluetoothAddress]) == 0:
-            return None
-        self.__lock.acquire()
-        oldest_packet = movelladot_pc_sdk.XsDataPacket(self.__packetBuffer[bluetoothAddress].pop(0))
-        self.__lock.release()
-        return oldest_packet
+        entry = self.getNextTimedPacket(bluetoothAddress)
+        return entry[1] if entry is not None else None
+
+    def getNextTimedPacket(self, bluetoothAddress):
+        """Return the next packet and its host monotonic reception time."""
+        with self.__lock:
+            buffer = self.__packetBuffer[bluetoothAddress]
+            return buffer.pop(0) if buffer else None
 
     def addDeviceToProgressBuffer(self, bluetoothAddress):
         """
@@ -374,11 +376,13 @@ class XdpcHandler(movelladot_pc_sdk.XsDotCallback):
             device: The device that initiated the callback.
             packet: The data packet that has been received (and processed).
         """
-        self.__lock.acquire()
-        while len(self.__packetBuffer[device.portInfo().bluetoothAddress()]) >= self.__maxNumberOfPacketsInBuffer:
-            self.__packetBuffer[device.portInfo().bluetoothAddress()].pop()
-        self.__packetBuffer[device.portInfo().bluetoothAddress()].append(movelladot_pc_sdk.XsDataPacket(packet))
-        self.__lock.release()
+        received_at = time.monotonic()
+        address = device.portInfo().bluetoothAddress()
+        with self.__lock:
+            buffer = self.__packetBuffer[address]
+            if len(buffer) >= self.__maxNumberOfPacketsInBuffer:
+                buffer.pop(0)
+            buffer.append((received_at, movelladot_pc_sdk.XsDataPacket(packet)))
 
     def onProgressUpdated(self, device, current, total, identifier):
         """

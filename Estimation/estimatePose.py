@@ -46,6 +46,41 @@ def _quat_mean(weights, particles):
 	return np.array([est0, est1, est2, est3], dtype=np.float64)
 
 
+class ArmParticleFilter:
+    """State shared by the recorded and live arm estimators."""
+
+    def __init__(self, q0, count, fx, fy, transform,
+                 transition=myStateTransitionFcn, likelihood=myMeasurementLikelihoodFcn):
+        self.count = count
+        self.particles = np.tile(q0.reshape(4, 1), (1, count))
+        _normalize_quaternions(self.particles)
+        self.weights = np.full(count, 1.0 / count)
+        self.camera = (fx, fy, transform)
+        self.transition = transition
+        self.likelihood = likelihood
+
+    def predict(self, gyro, dt):
+        self.particles = self.transition(self.particles, gyro, dt, self.count).reshape(4, self.count)
+        _normalize_quaternions(self.particles)
+
+    def correct(self, keypoints):
+        if not np.all(keypoints != 0.0):
+            return
+        self.weights *= self.likelihood(self.particles, keypoints, *self.camera)
+        total = np.sum(self.weights)
+        if np.isfinite(total) and total > 0.0:
+            self.weights /= total
+        else:
+            self.weights.fill(1.0 / self.count)
+        effective_count = 1.0 / (np.sum(self.weights ** 2) + 1e-12)
+        if effective_count < 0.5 * self.count:
+            self.particles = self.particles[:, multinomial_resample(self.weights)]
+            self.weights.fill(1.0 / self.count)
+
+    def orientation(self):
+        return _quat_mean(self.weights, self.particles)
+
+
 def estimatePose(q0,
 				 N,
 				 w_sw,
@@ -56,13 +91,6 @@ def estimatePose(q0,
 				 stateTransitionFcn,
 				 measurementLikelihoodFcn,
 				 noFilter=False):
-	# All particles represent the known initial orientation at the first IMU sample.
-	# Process noise in the transition function creates particle diversity afterwards.
-	particles = np.tile(q0.reshape(4,1), (1,N))
-	_normalize_quaternions(particles)
-
-	weights = np.ones(N)/N
-
 	sz_w = w_sw.shape[0]
 	if sz_w < 2:
 		raise ValueError("At least two IMU samples are required for integration.")
@@ -79,6 +107,7 @@ def estimatePose(q0,
 			)
 		return qEst
 
+	arm_filter = ArmParticleFilter(q0, N, fx, fy, T_cw, stateTransitionFcn, measurementLikelihoodFcn)
 	idx_kpts = 0
 
 	for idx_w in tqdm(range(sz_w), desc="Estimating", leave=True):
@@ -87,32 +116,15 @@ def estimatePose(q0,
 		# Predict from the previous IMU timestamp to the current timestamp.
 		if idx_w > 0:
 			dt_w = t - w_sw[idx_w-1,0]
-			particles = stateTransitionFcn(particles, w_sw[idx_w,1:], dt_w, N)
-			_normalize_quaternions(particles)
+			arm_filter.predict(w_sw[idx_w,1:], dt_w)
 
 		# Apply every video observation that has arrived by this IMU timestamp.
 		while idx_kpts < keypoints.shape[0] and keypoints[idx_kpts,0] <= t:
 			krow = keypoints[idx_kpts,1:]
 			idx_kpts += 1
-			if not np.all(krow != 0.0):
-				continue
+			arm_filter.correct(krow)
 
-			L = measurementLikelihoodFcn(particles, krow, fx, fy, T_cw)
-			weights *= L
-			s = np.sum(weights)
-			if np.isfinite(s) and s > 0.0:
-				weights /= s
-			else:
-				weights[:] = 1.0 / N
-
-			Neff = 1.0 / (np.sum(weights*weights) + 1e-12)
-			if Neff < 0.5 * N:
-				indices = multinomial_resample(weights)
-				particles = particles[:, indices]
-				weights[:] = 1.0 / N
-
-		# qEst[:, idx_w] now always represents exactly w_sw[idx_w, 0].
-		qEst[:,idx_w] = _quat_mean(weights, particles)
+		qEst[:,idx_w] = arm_filter.orientation()
 
 	return qEst
 
